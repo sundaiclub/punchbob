@@ -1,0 +1,14 @@
+[Unit]
+Description=Punch Sensor API
+After=network.target
+
+[Service]
+Type=simple
+User=punchbob
+WorkingDirectory=/home/punchbob/punching-bag/sensor
+ExecStart=/usr/bin/python3 punch_api.py
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

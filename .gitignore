@@ -1,0 +1,41 @@
+data/*
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+
+# Virtual Environments
+venv/
+.venv/
+env/
+.env/
+
+# Environment Variables
+.env
+.env.*
+
+# Database
+*.sqlite3
+*.db
+data/punching_bag.db
+
+# Logs
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+
+# OS Files
+.DS_Store
+Thumbs.db
+
+# IDE
+.vscode/
+.idea/
+.cursor/
+
+# Project Specific
+data/temp/
+
