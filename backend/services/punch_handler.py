@@ -3,6 +3,11 @@ import time
 import subprocess
 import threading
 from typing import Dict, List, Optional
+import os
+import pygame
+PYGAME_AVAILABLE = True
+
+
 from database import Database
 from services.hit_sounds import HitSoundPlayer
 
@@ -30,10 +35,28 @@ class PunchHandler:
         self.feedback_mode = feedback_mode
         self.data_dir = data_dir
 
+        # Initialize audio mixer if available
+        if PYGAME_AVAILABLE:
+            try:
+                if not pygame.mixer.get_init():
+                    # 44.1kHz, 16-bit, stereo, 512 sample buffer (low latency)
+                    pygame.mixer.init(frequency=44100, size=-16, channels=2, buffer=512)
+                    print("🔊 Audio mixer initialized (low latency)")
+            except Exception as e:
+                print(f"⚠️  Failed to initialize audio mixer: {e}")
+
+        self.sound_assets = {}  # Cache for pygame Sound objects: path -> Sound
+
         # Cache all responses for this character (trash talk)
         self.response_cache = self._load_response_cache()
         self.grunt_cache = self._load_grunt_cache()
         self.hit_sound_player = HitSoundPlayer(data_dir) if feedback_mode == 'hit_sounds' else None
+        
+        # Preload sounds into memory
+        self._preload_character_sounds()
+        if self.hit_sound_player:
+            self._preload_hit_sounds()
+
         self.recent_responses = []  # Track to avoid repetition
         self.max_recent = 5  # Remember last 5 responses
 
@@ -45,6 +68,50 @@ class PunchHandler:
         # Audio player
         self.audio_lock = threading.Lock()
         self.current_process = None
+
+    def _preload_sound(self, path: str):
+        """Load a sound file into memory for instant playback"""
+        if not PYGAME_AVAILABLE or not os.path.exists(path):
+            return
+
+        if path not in self.sound_assets:
+            try:
+                self.sound_assets[path] = pygame.mixer.Sound(path)
+            except Exception as e:
+                print(f"⚠️  Could not load sound {path}: {e}")
+
+    def _preload_character_sounds(self):
+        """Preload all character grunts and responses"""
+        print("  Loading character sounds into memory...")
+        count = 0
+        
+        # Load grunts
+        for level in self.grunt_cache:
+            for grunt in self.grunt_cache[level]:
+                self._preload_sound(grunt['audio_path'])
+                count += 1
+                
+        # Load trash talk responses
+        for tier in self.response_cache:
+            for response in self.response_cache[tier]:
+                self._preload_sound(response['audio_path'])
+                count += 1
+                
+        print(f"  ✓ Preloaded {count} character sounds")
+
+    def _preload_hit_sounds(self):
+        """Preload generic hit sounds"""
+        if not self.hit_sound_player:
+            return
+            
+        print("  Loading hit sounds into memory...")
+        count = 0
+        cache = self.hit_sound_player.sound_cache
+        for level in cache:
+            for path in cache[level]:
+                self._preload_sound(path)
+                count += 1
+        print(f"  ✓ Preloaded {count} hit sounds")
 
     def _load_response_cache(self) -> Dict[int, List[Dict]]:
         """Load all trash talk responses (tiers 1-5) for character"""
@@ -85,7 +152,7 @@ class PunchHandler:
 
         return cache
 
-    def handle_punch(self, force_value: float, max_force: float = 1023.0) -> Dict:
+    def handle_punch(self, force_value: float, max_force: float = 1023.0, is_initial: bool = False, is_final: bool = False) -> Dict:
         """
         Main handler called when accelerometer detects a punch.
 
@@ -98,6 +165,8 @@ class PunchHandler:
         Args:
             force_value: Raw force reading from accelerometer (0-1023)
             max_force: Maximum force value for normalization
+            is_initial: True if this is the immediate "start" of the hit (for sound)
+            is_final: True if this is the final "end" of the hit (for stats)
 
         Returns:
             Dict with response details including grunt and whether combo ended
@@ -112,7 +181,25 @@ class PunchHandler:
 
         # Play immediate feedback based on mode (if force > 20%)
         feedback_played = None
-        if force_pct >= 20:
+        
+        # --- Logic for Audio Playback ---
+        # Play sound if:
+        # 1. It's an "initial" event (immediate trigger) - ALWAYS play, ignore force threshold (assume valid hit)
+        # 2. It's a legacy event (no flags) AND force > 20%
+        # 3. Don't play sound on "final" event (to avoid double sound), unless we want a "heavy" correction?
+        #    For now, suppress final sound to ensure 1 punch = 1 sound.
+        
+        should_play_sound = False
+        if is_initial:
+            should_play_sound = True
+        elif is_final:
+            should_play_sound = False
+        else:
+            # Legacy / Standard logic
+            if force_pct >= 20:
+                should_play_sound = True
+
+        if should_play_sound:
             if self.feedback_mode == 'grunts':
                 # Play character voice grunt
                 grunt = self._select_grunt(force_pct)
@@ -127,8 +214,18 @@ class PunchHandler:
                     self._play_audio(hit_sound)
                     feedback_played = f"HIT ({force_pct:.0f}%)"
 
-            # else: silent mode - no immediate feedback
+        # --- Logic for Combo & Stats (Only on FINAL or Legacy) ---
+        # We don't want to log "initial" events as punches because force is inaccurate (100.0 placeholder)
+        if is_initial:
+            return {
+                "force": force_pct,
+                "tier": tier,
+                "feedback": feedback_played,
+                "is_initial": True
+            }
 
+        # Standard processing for final/legacy events
+        
         # Add to combo
         self.combo_punches.append({
             'force': force_pct,
@@ -269,9 +366,23 @@ class PunchHandler:
 
     def _play_audio(self, audio_path: str):
         """
-        Play audio file using mpg123 (lowest latency on Pi).
-        Non-blocking - returns immediately.
+        Play audio file. 
+        Tries to use preloaded pygame sound (instant).
+        Falls back to mpg123 subprocess if pygame not available.
         """
+        # 1. Try Pygame (Memory playback - Fastest)
+        if PYGAME_AVAILABLE and audio_path in self.sound_assets:
+            try:
+                # Stop currently playing sounds on this channel? 
+                # For now just play (mixing is fine, or maybe we want to cut off previous grunt?)
+                # Generally for punches, overlapping sounds is okay or even better.
+                # For trash talk, maybe we want to ensure clarity?
+                self.sound_assets[audio_path].play()
+                return
+            except Exception as e:
+                print(f"⚠️  Pygame playback error: {e}")
+
+        # 2. Fallback to mpg123 (Disk playback - Low Latency)
         with self.audio_lock:
             # Stop current audio if playing
             if self.current_process:
@@ -280,8 +391,6 @@ class PunchHandler:
                 except:
                     pass
 
-            # Start new audio playback
-            # mpg123 is pre-installed on Raspberry Pi OS and very fast
             try:
                 self.current_process = subprocess.Popen(
                     ['mpg123', '-q', audio_path],  # -q for quiet (no output)
@@ -289,8 +398,7 @@ class PunchHandler:
                     stderr=subprocess.DEVNULL
                 )
             except FileNotFoundError:
-                # Fallback to pygame if mpg123 not available (development)
-                print(f"mpg123 not found, install with: sudo apt-get install mpg123")
+                print(f"mpg123 not found. Install with: sudo apt-get install mpg123")
                 print(f"Would play: {audio_path}")
 
     def set_feedback_mode(self, mode: str):
@@ -304,12 +412,20 @@ class PunchHandler:
         self.feedback_mode = mode
 
         # Initialize hit sound player if switching to hit_sounds
-        if mode == 'hit_sounds' and not self.hit_sound_player:
-            self.hit_sound_player = HitSoundPlayer(self.data_dir)
-            print(f"   Loaded hit sound player")
+        if mode == 'hit_sounds':
+            if not self.hit_sound_player:
+                self.hit_sound_player = HitSoundPlayer(self.data_dir)
+                print(f"   Loaded hit sound player")
+                # Preload them now
+                self._preload_hit_sounds()
 
     def stop_audio(self):
         """Stop current audio playback"""
+        # Stop Pygame
+        if PYGAME_AVAILABLE:
+            pygame.mixer.stop()
+
+        # Stop subprocess
         with self.audio_lock:
             if self.current_process:
                 try:

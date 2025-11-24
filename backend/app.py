@@ -36,6 +36,23 @@ generator = CharacterGenerator(db, DATA_DIR)
 # Active workout sessions
 active_sessions = {}  # {session_id: PunchHandler}
 
+# Create a default handler for when no workout is active (just plays hit sounds)
+default_handler = None
+
+def init_default_handler():
+    """Initialize default handler for hit sounds when no workout is active"""
+    global default_handler
+    from services.punch_handler import PunchHandler
+    # Use session_id=0 and a dummy character_id for default handler
+    default_handler = PunchHandler(
+        db=db,
+        character_id=0,  # Dummy ID
+        session_id=0,    # Default session
+        feedback_mode='hit_sounds',  # Always use hit sounds
+        data_dir=DATA_DIR
+    )
+    print("✓ Initialized default hit sound handler")
+
 
 # ===== Character Management Routes =====
 
@@ -261,7 +278,7 @@ def handle_punch():
 
     Body:
     {
-        "session_id": 1,
+        "session_id": 1,  (or 0 for default hit sounds)
         "force": 789.5
     }
 
@@ -277,19 +294,29 @@ def handle_punch():
     data = request.json
     session_id = data.get('session_id')
     force = data.get('force')
+    is_initial = data.get('is_initial', False)
+    is_final = data.get('is_final', False)
 
-    if not session_id or force is None:
+    if session_id is None or force is None:
         return jsonify({"error": "session_id and force required"}), 400
 
-    handler = active_sessions.get(session_id)
-    if not handler:
-        return jsonify({"error": "Session not found or ended"}), 404
+    # Use default handler for session_id=0 (no active workout)
+    if session_id == 0:
+        handler = default_handler
+        if not handler:
+            init_default_handler()
+            handler = default_handler
+    else:
+        handler = active_sessions.get(session_id)
+        if not handler:
+            return jsonify({"error": "Session not found or ended"}), 404
 
     # Handle punch
-    result = handler.handle_punch(force)
+    result = handler.handle_punch(force, is_initial=is_initial, is_final=is_final)
 
-    # Broadcast to WebSocket clients
-    socketio.emit('punch', result, room=f'session_{session_id}')
+    # Broadcast to WebSocket clients (if not default session)
+    if session_id != 0:
+        socketio.emit('punch', result, room=f'session_{session_id}')
 
     return jsonify(result)
 
